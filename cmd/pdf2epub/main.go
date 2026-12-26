@@ -39,6 +39,8 @@ func runServer(args []string) {
 	maxJobs := fs.Int("max-jobs", 2, "Maksimal konversi paralel")
 	workers := fs.Int("workers", 1, "Jumlah worker paralel per PDF (mis. 4 untuk OCR/render lebih cepat)")
 	maxPages := fs.Int("max-pages", server.MaxPDFPages, "Batas maksimal halaman per file PDF")
+	maxSession := fs.Int("max-session", server.DefaultMaxSessions, "Maksimal sesi aktif bersamaan (0 = tanpa batas)")
+	sessionIdleMin := fs.Int("session-idle-minutes", 15, "Durasi idle sebelum slot sesi dilepas (menit, min 1)")
 	ttlSeconds := fs.Int("job-ttl-seconds", 3600, "Auto-cleanup job selesai lebih lama dari N detik (0 = nonaktif)")
 	jobsDir := fs.String("jobs-dir", envOr("WEB_JOBS_DIR", "_web_jobs"), "Folder penyimpanan job")
 	checkDeps := fs.Bool("check-deps", false, "Periksa ketersediaan dependensi sistem lalu keluar")
@@ -56,9 +58,15 @@ func runServer(args []string) {
 	defer srv.Close()
 	srv.SetWorkers(*workers)
 	srv.SetMaxPages(*maxPages)
+	srv.SetMaxSessions(*maxSession)
+	idleMin := *sessionIdleMin
+	if idleMin < 1 {
+		idleMin = 1
+	}
+	srv.SetSessionIdleTTL(time.Duration(idleMin) * time.Minute)
 
 	addr := fmt.Sprintf("%s:%d", *host, *port)
-	log.Printf("PDF Converter (Go) berjalan di http://%s (jobs dir: %s, max jobs: %d, workers: %d, max pages: %d, TTL: %ds)", addr, *jobsDir, *maxJobs, *workers, *maxPages, *ttlSeconds)
+	log.Printf("PDF Converter (Go) berjalan di http://%s (jobs dir: %s, max jobs: %d, workers: %d, max pages: %d, max session: %d, session idle: %dm, TTL: %ds)", addr, *jobsDir, *maxJobs, *workers, *maxPages, *maxSession, idleMin, *ttlSeconds)
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           srv.Handler(),

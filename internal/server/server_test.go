@@ -152,3 +152,75 @@ func TestBatchParallelProgressAndSemaphore(t *testing.T) {
 		t.Fatalf("expected Stage=%q, got %q", wantSkippedStage, jrSkipped.Stage)
 	}
 }
+
+func TestSessionLimitEnforcement(t *testing.T) {
+	srv, err := New(t.TempDir(), 1, 900)
+	if err != nil {
+		t.Fatalf("New server failed: %v", err)
+	}
+	defer srv.Close()
+	srv.SetMaxSessions(2)
+	h := srv.Handler()
+
+	reqWithUA := func(method, target, ua, sid string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		req.RemoteAddr = "10.0.0.1:12345"
+		req.Header.Set("User-Agent", ua)
+		if sid != "" {
+			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sid})
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// First two sessions allowed
+	if r := reqWithUA(http.MethodGet, "/", "BrowserA", "aaaaaaaaaaaaaaaa"); r.Code != http.StatusOK {
+		t.Fatalf("session 1 expected 200, got %d", r.Code)
+	}
+	if r := reqWithUA(http.MethodGet, "/", "BrowserB", "bbbbbbbbbbbbbbbb"); r.Code != http.StatusOK {
+		t.Fatalf("session 2 expected 200, got %d", r.Code)
+	}
+	// Existing session still allowed
+	if r := reqWithUA(http.MethodGet, "/", "BrowserA", "aaaaaaaaaaaaaaaa"); r.Code != http.StatusOK {
+		t.Fatalf("existing session 1 expected 200, got %d", r.Code)
+	}
+
+	// Third session rejected with 429 HTML page on GET /
+	r3 := reqWithUA(http.MethodGet, "/", "BrowserC", "cccccccccccccccc")
+	if r3.Code != http.StatusTooManyRequests {
+		t.Fatalf("session 3 GET / expected 429, got %d", r3.Code)
+	}
+	if r3.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429")
+	}
+
+	// Third session rejected with 429 JSON on /api/jobs
+	r3API := reqWithUA(http.MethodGet, "/api/jobs", "BrowserC", "cccccccccccccccc")
+	if r3API.Code != http.StatusTooManyRequests {
+		t.Fatalf("session 3 GET /api/jobs expected 429, got %d", r3API.Code)
+	}
+	var errPayload map[string]any
+	if err := json.Unmarshal(r3API.Body.Bytes(), &errPayload); err != nil {
+		t.Fatalf("invalid 429 JSON: %v", err)
+	}
+	if errPayload["code"] != "max_session_reached" {
+		t.Fatalf("unexpected 429 code: %v", errPayload["code"])
+	}
+
+	// /api/health and /api/system remain accessible when session limit is full
+	if r := reqWithUA(http.MethodGet, "/api/health", "Probe", "dddddddddddddddd"); r.Code != http.StatusOK {
+		t.Fatalf("/api/health expected 200, got %d", r.Code)
+	}
+	if r := reqWithUA(http.MethodGet, "/api/system", "Probe", "dddddddddddddddd"); r.Code != http.StatusOK {
+		t.Fatalf("/api/system expected 200, got %d", r.Code)
+	}
+
+	// Releasing session 1 frees a slot for session 3
+	if r := reqWithUA(http.MethodPost, "/api/session/release", "BrowserA", "aaaaaaaaaaaaaaaa"); r.Code != http.StatusOK {
+		t.Fatalf("release expected 200, got %d", r.Code)
+	}
+	if r := reqWithUA(http.MethodGet, "/", "BrowserC", "cccccccccccccccc"); r.Code != http.StatusOK {
+		t.Fatalf("session 3 after release expected 200, got %d", r.Code)
+	}
+}

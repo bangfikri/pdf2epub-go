@@ -49,6 +49,7 @@ type Server struct {
 	pdfSem    chan struct{}
 	workers   int
 	maxPages  int
+	sessions  *SessionTracker
 	stopCh    chan struct{}
 }
 
@@ -69,6 +70,7 @@ func New(jobsDir string, maxConcurrent, ttlSeconds int) (*Server, error) {
 		pdfSem:   make(chan struct{}, 2),
 		workers:  1,
 		maxPages: MaxPDFPages,
+		sessions: NewSessionTracker(DefaultMaxSessions, DefaultSessionIdleTTL),
 		stopCh:   make(chan struct{}),
 	}
 	s.registerRoutes()
@@ -101,6 +103,16 @@ func (s *Server) effectiveMaxPages() int {
 	return s.maxPages
 }
 
+// SetMaxSessions configures the maximum concurrent active sessions (0 = unlimited).
+func (s *Server) SetMaxSessions(n int) {
+	s.sessions.SetMax(n)
+}
+
+// SetSessionIdleTTL configures the idle timeout before a session slot is freed.
+func (s *Server) SetSessionIdleTTL(d time.Duration) {
+	s.sessions.SetIdleTTL(d)
+}
+
 // Handler returns the root http.Handler.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +140,7 @@ func (s *Server) cleanupLoop() {
 		select {
 		case <-ticker.C:
 			s.jm.CleanupExpired()
+			s.sessions.Prune()
 		case <-s.stopCh:
 			return
 		}
@@ -140,6 +153,15 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/":
+			sid := sessionPeek(r)
+			if allowed, active, maxLimit, waitSec := s.sessions.Allow(sid); !allowed {
+				w.Header().Set("Retry-After", strconv.Itoa(waitSec))
+				w.Header().Set("Cache-Control", "private, no-store")
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write(renderSessionLimitPage(active, maxLimit, waitSec))
+				return
+			}
 			s.serveEmbedded(w, "index.html", "text/html; charset=utf-8", "private, no-cache")
 		case "/manifest.json":
 			s.serveEmbedded(w, "manifest.json", "application/manifest+json", "private, no-cache")
@@ -180,6 +202,26 @@ func (s *Server) serveEmbedded(w http.ResponseWriter, name, contentType, cacheCo
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	path := r.URL.Path
+	sidPeek := sessionPeek(r)
+	if path == "/api/session/release" && r.Method == http.MethodPost {
+		s.sessions.Release(sidPeek)
+		writeJSON(w, http.StatusOK, map[string]any{"released": true})
+		return
+	}
+	exempt := path == "/api/health" || path == "/api/system"
+	if !exempt {
+		if allowed, active, maxLimit, waitSec := s.sessions.Allow(sidPeek); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(waitSec))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"detail":              fmt.Sprintf("Batas sesi aktif tercapai (%d/%d). Silakan tunggu sesi pengguna lain selesai.", active, maxLimit),
+				"code":                "max_session_reached",
+				"active_sessions":     active,
+				"max_sessions":        maxLimit,
+				"retry_after_seconds": waitSec,
+			})
+			return
+		}
+	}
 	session := sessionFromRequest(w, r)
 
 	switch {
@@ -235,12 +277,16 @@ func (s *Server) handleSystem(w http.ResponseWriter) {
 			}
 		}
 	}
+	activeSess, maxSess, sessIdle := s.sessions.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app_uptime_seconds":    int64(time.Since(s.jm.appStartTime).Seconds()),
 		"system_uptime_seconds": sysUptime,
 		"job_ttl_seconds":       s.jm.ttlSeconds,
 		"active_jobs":           active,
 		"queued_jobs":           queued,
+		"active_sessions":       activeSess,
+		"max_sessions":          maxSess,
+		"session_idle_seconds":  sessIdle,
 	})
 }
 
@@ -761,6 +807,40 @@ func (s *Server) handleJobSubroute(w http.ResponseWriter, r *http.Request, sessi
 			writeJSON(w, http.StatusOK, info)
 			return
 		}
+	case "preview":
+		if len(parts) == 3 && r.Method == http.MethodGet {
+			fp := resolveSafeOutputFile(rec.dir, parts[2])
+			if fp == "" {
+				writeJSON(w, http.StatusNotFound, map[string]any{"detail": "File tidak ditemukan."})
+				return
+			}
+			manifest, err := epub.GetPreviewManifest(fp)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, manifest)
+			return
+		}
+		if len(parts) >= 5 && parts[3] == "asset" && r.Method == http.MethodGet {
+			fp := resolveSafeOutputFile(rec.dir, parts[2])
+			if fp == "" {
+				writeJSON(w, http.StatusNotFound, map[string]any{"detail": "File tidak ditemukan."})
+				return
+			}
+			relPath := strings.Join(parts[4:], "/")
+			data, mt, err := epub.ReadAsset(fp, relPath)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]any{"detail": "Aset EPUB tidak ditemukan."})
+				return
+			}
+			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+			w.Header().Set("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data:; script-src 'none'; object-src 'none'; base-uri 'self'")
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.Header().Set("Content-Type", mt)
+			_, _ = w.Write(data)
+			return
+		}
 	case "cover":
 		if len(parts) == 3 && r.Method == http.MethodGet {
 			fp := resolveSafeOutputFile(rec.dir, parts[2])
@@ -941,6 +1021,34 @@ func isLoopbackAddr(remoteAddr string) bool {
 	}
 	ip := net.ParseIP(strings.TrimSpace(host))
 	return ip != nil && ip.IsLoopback()
+}
+
+func sessionPeek(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookieName); err == nil && len(c.Value) >= 16 {
+		return c.Value
+	}
+	// Trust proxy IP headers only when directly behind local reverse proxy/cloudflared
+	ip := ""
+	if isLoopbackAddr(r.RemoteAddr) {
+		ip = strings.TrimSpace(r.Header.Get("CF-Connecting-IP"))
+		if ip == "" {
+			xff := r.Header.Get("X-Forwarded-For")
+			if idx := strings.Index(xff, ","); idx > 0 {
+				ip = strings.TrimSpace(xff[:idx])
+			} else {
+				ip = strings.TrimSpace(xff)
+			}
+		}
+	}
+	if ip == "" {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err == nil {
+			ip = host
+		} else {
+			ip = r.RemoteAddr
+		}
+	}
+	return SessionKey(ip, r.UserAgent())
 }
 
 func sessionFromRequest(w http.ResponseWriter, r *http.Request) string {

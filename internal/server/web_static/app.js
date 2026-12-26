@@ -761,7 +761,8 @@
             return `<a class="btn btn-primary btn-sm" href="${url}" download>Unduh ${escapeHtml(f.format.toUpperCase())}${exp} (${formatBytes(f.size_bytes)})</a>` +
               `<button type="button" class="btn btn-secondary btn-sm" data-inspect-job="${escapeHtml(job.job_id)}" data-inspect-file="${escapeHtml(f.filename)}">Info</button>`
               + (String(f.filename || "").toLowerCase().endsWith(".epub")
-                ? ` <button type="button" class="btn btn-secondary btn-sm" data-edit-job="${escapeHtml(job.job_id)}" data-edit-file="${escapeHtml(f.filename)}">Edit</button>`
+                ? ` <button type="button" class="btn btn-secondary btn-sm" data-preview-job="${escapeHtml(job.job_id)}" data-preview-file="${escapeHtml(f.filename)}">Preview</button>`
+                  + ` <button type="button" class="btn btn-secondary btn-sm" data-edit-job="${escapeHtml(job.job_id)}" data-edit-file="${escapeHtml(f.filename)}">Edit</button>`
                 : "");
           })
           .join("");
@@ -905,6 +906,7 @@
                   </div>
                   <div class="history-file-actions">
                     <button type="button" class="btn btn-secondary btn-sm" data-inspect-job="${escapeHtml(job.job_id)}" data-inspect-file="${escapeHtml(o.filename)}">Info</button>
+                    ${String(o.filename || "").toLowerCase().endsWith(".epub") ? `<button type="button" class="btn btn-secondary btn-sm" data-preview-job="${escapeHtml(job.job_id)}" data-preview-file="${escapeHtml(o.filename)}">Preview</button>` : ""}
                     ${String(o.filename || "").toLowerCase().endsWith(".epub") ? `<button type="button" class="btn btn-secondary btn-sm" data-edit-job="${escapeHtml(job.job_id)}" data-edit-file="${escapeHtml(o.filename)}">Edit</button>` : ""}
                     <a class="btn btn-primary btn-sm" href="${dlUrl}" download>Unduh</a>
                   </div>
@@ -961,6 +963,14 @@
       const jobId = inspectBtn.getAttribute("data-inspect-job");
       const filename = inspectBtn.getAttribute("data-inspect-file");
       openInspectModal(jobId, filename);
+      return;
+    }
+
+    const previewBtn = e.target.closest("[data-preview-job]");
+    if (previewBtn) {
+      const jobId = previewBtn.getAttribute("data-preview-job");
+      const filename = previewBtn.getAttribute("data-preview-file");
+      openPreviewEpubModal(jobId, filename);
       return;
     }
 
@@ -1806,6 +1816,318 @@
     $("applyEditPdfBtn").addEventListener("click", () => submitEditPdf("apply"));
   }
 
+
+
+  // --- EPUB Live Preview & Inline Metadata/Chapter Editor ---
+  let previewEpubState = {
+    jobId: "",
+    filename: "",
+    spine: [],
+    chapters: [],
+    spineIdx: 0,
+    fontScale: 100,
+    theme: localStorage.getItem("pdf2epub_preview_theme") || "light",
+    cacheBust: Date.now(),
+  };
+
+  function closePreviewEpubModal() {
+    const modal = $("previewEpubModal");
+    if (modal) modal.classList.add("hidden");
+    const frame = $("previewEpubFrame");
+    if (frame) frame.src = "about:blank";
+  }
+
+  function buildPreviewAssetUrl(href) {
+    const clean = String(href || "").split("#")[0].replace(/^\/+/, "");
+    const hashPart = String(href || "").includes("#") ? "#" + String(href).split("#")[1] : "";
+    const encodedPath = clean.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+    return `/api/jobs/${encodeURIComponent(previewEpubState.jobId)}/preview/${encodeURIComponent(previewEpubState.filename)}/asset/${encodedPath}?t=${previewEpubState.cacheBust}${hashPart}`;
+  }
+
+  function applyPreviewThemeButtons() {
+    document.querySelectorAll("[data-preview-theme]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-preview-theme") === previewEpubState.theme);
+    });
+  }
+
+  function applyPreviewFrameFont() {
+    const frame = $("previewEpubFrame");
+    if (!frame) return;
+    const themeMap = {
+      light: { bg: "#ffffff", fg: "#1b2430", link: "#1d4ed8", imgFilter: "none" },
+      sepia: { bg: "#f4ecd8", fg: "#433422", link: "#8b4513", imgFilter: "sepia(0.15)" },
+      dark:  { bg: "#141820", fg: "#e2e8f0", link: "#93c5fd", imgFilter: "brightness(0.92)" },
+    };
+    const t = themeMap[previewEpubState.theme] || themeMap.light;
+    frame.style.background = t.bg;
+    applyPreviewThemeButtons();
+    try {
+      const doc = frame.contentDocument;
+      if (!doc || !doc.body) return;
+      doc.body.style.fontSize = `${previewEpubState.fontScale}%`;
+      let st = doc.getElementById("pdf2epub-preview-style");
+      if (!st) {
+        st = doc.createElement("style");
+        st.id = "pdf2epub-preview-style";
+        (doc.head || doc.documentElement).appendChild(st);
+      }
+      st.textContent =
+        `html,body{background:${t.bg} !important;color:${t.fg} !important;}` +
+        `body{max-width:74ch;margin:0 auto;padding:1.25rem 1.4rem;line-height:1.65;}` +
+        `a{color:${t.link} !important;}` +
+        `img{max-width:100%;height:auto;filter:${t.imgFilter};}`;
+    } catch (_) {
+      // Ignore cross-origin or blank frame errors
+    }
+  }
+
+  function loadPreviewHref(href) {
+    if (!href) return;
+    const base = String(href).split("#")[0];
+    const idx = previewEpubState.spine.findIndex((s) => s === base);
+    if (idx >= 0) previewEpubState.spineIdx = idx;
+    const frame = $("previewEpubFrame");
+    if (frame) frame.src = buildPreviewAssetUrl(href);
+    updatePreviewNavCounter();
+    renderPreviewChapters();
+  }
+
+  function updatePreviewNavCounter() {
+    const total = Math.max(1, previewEpubState.spine.length);
+    const cur = Math.min(total, previewEpubState.spineIdx + 1);
+    const counter = $("previewEpubCounter");
+    if (counter) counter.textContent = `${cur} / ${total}`;
+    const prevBtn = $("previewPrevBtn");
+    const nextBtn = $("previewNextBtn");
+    if (prevBtn) prevBtn.disabled = previewEpubState.spineIdx <= 0;
+    if (nextBtn) nextBtn.disabled = previewEpubState.spineIdx >= total - 1;
+  }
+
+  function renderPreviewChapters() {
+    const list = $("previewChaptersList");
+    if (!list) return;
+    const curSpine = previewEpubState.spine[previewEpubState.spineIdx] || "";
+    if (!previewEpubState.chapters.length) {
+      list.innerHTML = `<div style="font-size:0.8rem;color:var(--text-muted);">Belum ada daftar bab. Klik "+ Bab" untuk menambah.</div>`;
+      return;
+    }
+    list.innerHTML = previewEpubState.chapters.map((ch, idx) => {
+      const chBase = String(ch.href || "").split("#")[0];
+      const isActive = chBase && curSpine && chBase === curSpine;
+      return `
+        <div class="epub-toc-row${isActive ? " active" : ""}" data-ptoc-idx="${idx}">
+          <div class="epub-toc-row-top">
+            <input type="text" data-ptoc-title="${idx}" value="${escapeHtml(ch.title || "")}" placeholder="Judul bab" />
+          </div>
+          <div class="epub-toc-row-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-ptoc-open="${idx}">Buka</button>
+            <div style="display:flex;gap:0.2rem;">
+              <button type="button" class="btn btn-secondary btn-sm" data-ptoc-up="${idx}" ${idx === 0 ? "disabled" : ""} title="Naikkan">↑</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-ptoc-down="${idx}" ${idx === previewEpubState.chapters.length - 1 ? "disabled" : ""} title="Turunkan">↓</button>
+              <button type="button" class="btn btn-danger btn-sm" data-ptoc-del="${idx}" title="Hapus">×</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  async function openPreviewEpubModal(jobId, filename) {
+    previewEpubState.jobId = jobId;
+    previewEpubState.filename = filename;
+    previewEpubState.spineIdx = 0;
+    previewEpubState.fontScale = 100;
+    previewEpubState.cacheBust = Date.now();
+
+    $("previewEpubTitle").textContent = filename;
+    $("previewEpubSubtitle").textContent = `Job #${jobId}`;
+    $("downloadPreviewEpubBtn").href = `/api/jobs/${encodeURIComponent(jobId)}/download/${encodeURIComponent(filename)}`;
+    $("previewEpubError").classList.add("hidden");
+    $("previewEpubLoading").classList.remove("hidden");
+    $("previewEpubFrame").src = "about:blank";
+    $("previewEpubModal").classList.remove("hidden");
+
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/preview/${encodeURIComponent(filename)}`, { cache: "no-store" });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `Gagal memuat preview EPUB (${res.status})`);
+      }
+      const data = await res.json();
+      previewEpubState.spine = Array.isArray(data.spine) ? data.spine : [];
+      previewEpubState.chapters = Array.isArray(data.chapters) ? data.chapters.map((c) => ({ ...c })) : [];
+      const meta = data.metadata || {};
+      $("previewEpubTitle").textContent = data.title || meta.title || filename;
+      $("previewEpubSubtitle").textContent = `${data.author || meta.creator || "Tanpa penulis"} • ${filename}`;
+      $("previewMetaTitle").value = meta.title || data.title || "";
+      $("previewMetaCreator").value = meta.creator || data.author || "";
+      $("previewMetaLanguage").value = meta.language || data.language || "";
+      $("previewMetaPublisher").value = meta.publisher || data.publisher || "";
+      $("previewMetaSubject").value = meta.subject || "";
+      $("previewMetaDate").value = meta.date || "";
+      $("previewMetaDescription").value = meta.description || "";
+
+      $("previewEpubLoading").classList.add("hidden");
+      renderPreviewChapters();
+      if (previewEpubState.spine.length > 0) {
+        loadPreviewHref(previewEpubState.spine[0]);
+      } else if (previewEpubState.chapters.length > 0) {
+        loadPreviewHref(previewEpubState.chapters[0].href);
+      } else {
+        updatePreviewNavCounter();
+      }
+    } catch (err) {
+      $("previewEpubLoading").classList.add("hidden");
+      $("previewEpubError").textContent = err.message || "Gagal membuka preview EPUB.";
+      $("previewEpubError").classList.remove("hidden");
+    }
+  }
+
+  async function savePreviewEpubEdits() {
+    const btn = $("savePreviewEpubBtn");
+    const errEl = $("previewEpubError");
+    errEl.classList.add("hidden");
+    btn.disabled = true;
+    btn.textContent = "Menyimpan...";
+    try {
+      const payload = {
+        metadata: {
+          title: $("previewMetaTitle").value.trim(),
+          creator: $("previewMetaCreator").value.trim(),
+          language: $("previewMetaLanguage").value.trim(),
+          publisher: $("previewMetaPublisher").value.trim(),
+          subject: $("previewMetaSubject").value.trim(),
+          date: $("previewMetaDate").value.trim(),
+          description: $("previewMetaDescription").value.trim(),
+        },
+        chapters: previewEpubState.chapters
+          .filter((c) => String(c.title || "").trim() !== "")
+          .map((c) => ({ title: String(c.title).trim(), href: c.href || "content.xhtml", depth: c.depth || 0 })),
+      };
+      const fd = new FormData();
+      fd.append("payload", JSON.stringify(payload));
+      const res = await fetch(`/api/jobs/${encodeURIComponent(previewEpubState.jobId)}/edit/${encodeURIComponent(previewEpubState.filename)}`, {
+        method: "POST",
+        body: fd,
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.detail || `Gagal menyimpan perubahan (${res.status})`);
+      }
+      const updated = await res.json();
+      previewEpubState.cacheBust = Date.now();
+      if (updated && updated.title) {
+        $("previewEpubTitle").textContent = updated.title;
+      }
+      $("previewEpubSubtitle").textContent = `${$("previewMetaCreator").value.trim() || "Tanpa penulis"} • ${previewEpubState.filename}`;
+      if (previewEpubState.spine[previewEpubState.spineIdx]) {
+        $("previewEpubFrame").src = buildPreviewAssetUrl(previewEpubState.spine[previewEpubState.spineIdx]);
+      }
+      showToast("Metadata & bab EPUB berhasil disimpan.");
+    } catch (err) {
+      errEl.textContent = err.message || "Gagal menyimpan perubahan EPUB.";
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Simpan Perubahan";
+    }
+  }
+
+  if ($("previewEpubModal")) {
+    $("closePreviewEpubBtn").addEventListener("click", closePreviewEpubModal);
+    $("previewEpubModal").addEventListener("click", (e) => {
+      if (e.target === $("previewEpubModal")) closePreviewEpubModal();
+    });
+    $("previewEpubFrame").addEventListener("load", applyPreviewFrameFont);
+    document.querySelectorAll("[data-preview-theme]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        previewEpubState.theme = btn.getAttribute("data-preview-theme") || "light";
+        try { localStorage.setItem("pdf2epub_preview_theme", previewEpubState.theme); } catch (_) {}
+        applyPreviewFrameFont();
+      });
+    });
+    $("previewFontDecBtn").addEventListener("click", () => {
+      previewEpubState.fontScale = Math.max(70, previewEpubState.fontScale - 10);
+      applyPreviewFrameFont();
+    });
+    $("previewFontIncBtn").addEventListener("click", () => {
+      previewEpubState.fontScale = Math.min(180, previewEpubState.fontScale + 10);
+      applyPreviewFrameFont();
+    });
+    $("previewPrevBtn").addEventListener("click", () => {
+      if (previewEpubState.spineIdx > 0) {
+        previewEpubState.spineIdx -= 1;
+        loadPreviewHref(previewEpubState.spine[previewEpubState.spineIdx]);
+      }
+    });
+    $("previewNextBtn").addEventListener("click", () => {
+      if (previewEpubState.spineIdx < previewEpubState.spine.length - 1) {
+        previewEpubState.spineIdx += 1;
+        loadPreviewHref(previewEpubState.spine[previewEpubState.spineIdx]);
+      }
+    });
+    $("togglePreviewSideBtn").addEventListener("click", () => {
+      $("previewEpubSide").classList.toggle("hidden");
+    });
+    document.querySelectorAll("[data-preview-tab]").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        const target = tabBtn.getAttribute("data-preview-tab");
+        document.querySelectorAll("[data-preview-tab]").forEach((b) => b.classList.toggle("active", b === tabBtn));
+        $("previewSideToc").classList.toggle("hidden", target !== "toc");
+        $("previewSideMeta").classList.toggle("hidden", target !== "meta");
+      });
+    });
+    $("previewAddChapterBtn").addEventListener("click", () => {
+      const href = previewEpubState.spine[previewEpubState.spineIdx] || "content.xhtml";
+      previewEpubState.chapters.push({ title: "Bab Baru", href, depth: 0 });
+      renderPreviewChapters();
+    });
+    $("previewChaptersList").addEventListener("input", (e) => {
+      const inp = e.target.closest("[data-ptoc-title]");
+      if (!inp) return;
+      const idx = Number(inp.getAttribute("data-ptoc-title"));
+      if (previewEpubState.chapters[idx]) {
+        previewEpubState.chapters[idx].title = inp.value;
+      }
+    });
+    $("previewChaptersList").addEventListener("click", (e) => {
+      const openBtn = e.target.closest("[data-ptoc-open]");
+      if (openBtn) {
+        const idx = Number(openBtn.getAttribute("data-ptoc-open"));
+        if (previewEpubState.chapters[idx]) loadPreviewHref(previewEpubState.chapters[idx].href);
+        return;
+      }
+      const upBtn = e.target.closest("[data-ptoc-up]");
+      if (upBtn) {
+        const idx = Number(upBtn.getAttribute("data-ptoc-up"));
+        if (idx > 0) {
+          const tmp = previewEpubState.chapters[idx - 1];
+          previewEpubState.chapters[idx - 1] = previewEpubState.chapters[idx];
+          previewEpubState.chapters[idx] = tmp;
+          renderPreviewChapters();
+        }
+        return;
+      }
+      const downBtn = e.target.closest("[data-ptoc-down]");
+      if (downBtn) {
+        const idx = Number(downBtn.getAttribute("data-ptoc-down"));
+        if (idx < previewEpubState.chapters.length - 1) {
+          const tmp = previewEpubState.chapters[idx + 1];
+          previewEpubState.chapters[idx + 1] = previewEpubState.chapters[idx];
+          previewEpubState.chapters[idx] = tmp;
+          renderPreviewChapters();
+        }
+        return;
+      }
+      const delBtn = e.target.closest("[data-ptoc-del]");
+      if (delBtn) {
+        const idx = Number(delBtn.getAttribute("data-ptoc-del"));
+        previewEpubState.chapters.splice(idx, 1);
+        renderPreviewChapters();
+      }
+    });
+    $("savePreviewEpubBtn").addEventListener("click", savePreviewEpubEdits);
+  }
 
   loadLayoutSettings();
   loadHealth();

@@ -65,12 +65,34 @@ type opfPackage struct {
 			Properties string `xml:"properties,attr"`
 		} `xml:"item"`
 	} `xml:"manifest"`
+	Spine struct {
+		ItemRefs []struct {
+			IDRef string `xml:"idref,attr"`
+		} `xml:"itemref"`
+	} `xml:"spine"`
+}
+
+// PreviewManifest holds metadata, TOC chapters, and ordered spine hrefs for the in-app EPUB reader.
+type PreviewManifest struct {
+	Title     string            `json:"title"`
+	Author    string            `json:"author"`
+	Language  string            `json:"language"`
+	Publisher string            `json:"publisher"`
+	HasCover  bool              `json:"has_cover"`
+	Chapters  []ChapterInfo     `json:"chapters"`
+	Metadata  map[string]string `json:"metadata"`
+	Fonts     map[string]any    `json:"fonts"`
+	Spine     []string          `json:"spine"`
 }
 
 var (
 	dcTagRe       = func(tag string) *regexp.Regexp { return regexp.MustCompile(`(?s)<dc:` + tag + `[^>]*>.*?</dc:` + tag + `>`) }
 	customStyleRe = regexp.MustCompile(`(?s)/\* pdf2epub-editor-start \*/.*?/\* pdf2epub-editor-end \*/\s*`)
 	safeFontRe    = regexp.MustCompile(`^[A-Za-z0-9 ,'\"_\-]+$`)
+	navBlockRe    = regexp.MustCompile(`(?is)<nav\b[^>]*epub:type=["']toc["'][^>]*>(.*?)</nav>`)
+	navAnchorRe   = regexp.MustCompile(`(?is)<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>`)
+	stripTagsRe   = regexp.MustCompile(`(?s)<[^>]+>`)
+	whitespaceRe  = regexp.MustCompile(`\s+`)
 )
 
 // Inspect reads basic metadata and cover availability from an EPUB file.
@@ -124,8 +146,186 @@ func Inspect(epubPath string) (*InspectInfo, error) {
 				break
 			}
 		}
+		if chs := extractChaptersFromZip(zr.File, opfFile.Name, &pkg); len(chs) > 0 {
+			info.Chapters = chs
+		}
 	}
 	return info, nil
+}
+
+// GetPreviewManifest returns metadata, real chapters, and ordered spine files for EPUB preview.
+func GetPreviewManifest(epubPath string) (*PreviewManifest, error) {
+	info, err := Inspect(epubPath)
+	if err != nil {
+		return nil, err
+	}
+	pm := &PreviewManifest{
+		Title:     info.Title,
+		Author:    info.Author,
+		Language:  info.Language,
+		Publisher: info.Publisher,
+		HasCover:  info.HasCover,
+		Chapters:  info.Chapters,
+		Metadata:  info.Metadata,
+		Fonts:     info.Fonts,
+		Spine:     []string{},
+	}
+	zr, err := zip.OpenReader(epubPath)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+
+	var opfFile *zip.File
+	for _, f := range zr.File {
+		if strings.HasSuffix(strings.ToLower(f.Name), ".opf") {
+			opfFile = f
+			break
+		}
+	}
+	if opfFile != nil {
+		if raw, err := readZipFile(opfFile); err == nil {
+			var pkg opfPackage
+			if xml.Unmarshal(raw, &pkg) == nil {
+				idToHref := map[string]string{}
+				for _, it := range pkg.Manifest.Items {
+					idToHref[it.ID] = it.Href
+				}
+				for _, ref := range pkg.Spine.ItemRefs {
+					if h, ok := idToHref[ref.IDRef]; ok && h != "" {
+						pm.Spine = append(pm.Spine, h)
+					}
+				}
+			}
+		}
+	}
+	if len(pm.Spine) == 0 && len(pm.Chapters) > 0 {
+		seen := map[string]bool{}
+		for _, ch := range pm.Chapters {
+			base := strings.SplitN(ch.Href, "#", 2)[0]
+			if base != "" && !seen[base] {
+				seen[base] = true
+				pm.Spine = append(pm.Spine, base)
+			}
+		}
+	}
+	return pm, nil
+}
+
+// ReadAsset safely reads a single file relative to the OPF directory inside an EPUB ZIP.
+func ReadAsset(epubPath, relPath string) ([]byte, string, error) {
+	rel := strings.TrimSpace(relPath)
+	rel = strings.ReplaceAll(rel, "\\", "/")
+	rel = strings.TrimPrefix(rel, "/")
+	if rel == "" || strings.Contains(rel, "..") {
+		return nil, "", fmt.Errorf("path aset tidak valid")
+	}
+	zr, err := zip.OpenReader(epubPath)
+	if err != nil {
+		return nil, "", err
+	}
+	defer zr.Close()
+
+	opfDir := "."
+	for _, f := range zr.File {
+		if strings.HasSuffix(strings.ToLower(f.Name), ".opf") {
+			opfDir = path.Dir(f.Name)
+			break
+		}
+	}
+	target := path.Clean(path.Join(opfDir, rel))
+	if strings.HasPrefix(target, "..") {
+		return nil, "", fmt.Errorf("path aset di luar arsip")
+	}
+	f := findZip(zr.File, target)
+	if f == nil {
+		f = findZip(zr.File, path.Clean(rel))
+	}
+	if f == nil {
+		return nil, "", os.ErrNotExist
+	}
+	data, err := readZipFile(f)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, epubAssetContentType(f.Name), nil
+}
+
+func epubAssetContentType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".xhtml", ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".png":
+		return "image/png"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".woff2":
+		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".ttf":
+		return "font/ttf"
+	case ".otf":
+		return "font/otf"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func extractChaptersFromZip(files []*zip.File, opfName string, pkg *opfPackage) []ChapterInfo {
+	opfDir := path.Dir(opfName)
+	var navPath string
+	for _, it := range pkg.Manifest.Items {
+		if strings.Contains(it.Properties, "nav") {
+			navPath = path.Clean(path.Join(opfDir, it.Href))
+			break
+		}
+	}
+	if navPath == "" {
+		for _, f := range files {
+			if strings.HasSuffix(strings.ToLower(f.Name), "nav.xhtml") {
+				navPath = f.Name
+				break
+			}
+		}
+	}
+	if navPath != "" {
+		if nf := findZip(files, navPath); nf != nil {
+			if raw, err := readZipFile(nf); err == nil {
+				if chs := parseNavChapters(string(raw)); len(chs) > 0 {
+					return chs
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func parseNavChapters(navHTML string) []ChapterInfo {
+	scope := navHTML
+	if m := navBlockRe.FindStringSubmatch(navHTML); len(m) > 1 {
+		scope = m[1]
+	}
+	matches := navAnchorRe.FindAllStringSubmatch(scope, -1)
+	var out []ChapterInfo
+	for _, m := range matches {
+		href := sanitizeChapterHref(html.UnescapeString(strings.TrimSpace(m[1])))
+		title := html.UnescapeString(stripTagsRe.ReplaceAllString(m[2], ""))
+		title = strings.TrimSpace(whitespaceRe.ReplaceAllString(title, " "))
+		if title == "" {
+			continue
+		}
+		out = append(out, ChapterInfo{Title: title, Href: href, Depth: 0})
+	}
+	return out
 }
 
 // ExtractCover returns the cover image bytes and media type from an EPUB file.

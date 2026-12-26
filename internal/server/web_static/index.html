@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png" />
   <link rel="apple-touch-icon" href="/static/icon-192.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=24" />
+  <link rel="stylesheet" href="/static/styles.css?v=26" />
 </head>
 <body>
   <div class="app-shell">
@@ -578,7 +578,89 @@
     </div>
   </div>
 
+  <!-- Preview EPUB Modal (Reader + Metadata & Chapter Editor) -->
+  <div id="previewEpubModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="previewEpubTitle">
+    <div class="modal modal-preview-epub">
+      <div class="modal-header epub-preview-header">
+        <div class="epub-preview-title-wrap">
+          <h3 id="previewEpubTitle">Preview EPUB</h3>
+          <span id="previewEpubSubtitle" class="epub-preview-subtitle"></span>
+        </div>
+        <div class="epub-preview-toolbar">
+          <div class="epub-theme-switch" role="group" aria-label="Tema baca">
+            <button type="button" class="btn btn-secondary btn-sm" data-preview-theme="light" title="Tema terang">Terang</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-preview-theme="sepia" title="Tema sepia">Sepia</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-preview-theme="dark" title="Tema gelap">Gelap</button>
+          </div>
+          <button id="previewFontDecBtn" type="button" class="btn btn-secondary btn-sm" title="Perkecil teks">A-</button>
+          <button id="previewFontIncBtn" type="button" class="btn btn-secondary btn-sm" title="Perbesar teks">A+</button>
+          <button id="previewPrevBtn" type="button" class="btn btn-secondary btn-sm" title="Bagian sebelumnya">‹</button>
+          <span id="previewEpubCounter" class="epub-preview-counter">1 / 1</span>
+          <button id="previewNextBtn" type="button" class="btn btn-secondary btn-sm" title="Bagian berikutnya">›</button>
+          <button id="togglePreviewSideBtn" type="button" class="btn btn-secondary btn-sm">Bab &amp; Metadata</button>
+          <a id="downloadPreviewEpubBtn" class="btn btn-primary btn-sm" href="#" download>Unduh</a>
+          <button id="closePreviewEpubBtn" type="button" class="btn btn-secondary btn-sm">Tutup</button>
+        </div>
+      </div>
+      <div class="epub-preview-shell">
+        <div class="epub-preview-reader-wrap">
+          <div id="previewEpubError" class="alert-error hidden" style="margin:0.75rem;"></div>
+          <div id="previewEpubLoading" class="epub-preview-loading hidden">Memuat pratinjau EPUB...</div>
+          <iframe id="previewEpubFrame" class="epub-preview-frame" sandbox="allow-same-origin" title="Preview EPUB"></iframe>
+        </div>
+        <aside id="previewEpubSide" class="epub-preview-side">
+          <div class="edit-tabs" role="tablist">
+            <button type="button" class="edit-tab active" data-preview-tab="toc">Bab / TOC</button>
+            <button type="button" class="edit-tab" data-preview-tab="meta">Metadata</button>
+          </div>
+          <div class="epub-preview-side-body">
+            <div id="previewSideToc" class="preview-tab-panel">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem; margin-bottom:0.55rem;">
+                <span style="font-size:0.78rem; color:var(--text-muted);">Klik <strong>Buka</strong> untuk lompat, atau ubah judul bab.</span>
+                <button id="previewAddChapterBtn" type="button" class="btn btn-secondary btn-sm">+ Bab</button>
+              </div>
+              <div id="previewChaptersList" class="epub-toc-list"></div>
+            </div>
+            <div id="previewSideMeta" class="preview-tab-panel hidden">
+              <div class="field">
+                <label for="previewMetaTitle">Judul Buku</label>
+                <input id="previewMetaTitle" type="text" placeholder="Judul buku" />
+              </div>
+              <div class="field">
+                <label for="previewMetaCreator">Penulis</label>
+                <input id="previewMetaCreator" type="text" placeholder="Nama penulis" />
+              </div>
+              <div class="field">
+                <label for="previewMetaLanguage">Bahasa (ISO)</label>
+                <input id="previewMetaLanguage" type="text" placeholder="id atau en" />
+              </div>
+              <div class="field">
+                <label for="previewMetaPublisher">Penerbit</label>
+                <input id="previewMetaPublisher" type="text" placeholder="Nama penerbit" />
+              </div>
+              <div class="field">
+                <label for="previewMetaSubject">Kategori / Subjek</label>
+                <input id="previewMetaSubject" type="text" placeholder="Novel, Fiksi, dll." />
+              </div>
+              <div class="field">
+                <label for="previewMetaDate">Tanggal Terbit</label>
+                <input id="previewMetaDate" type="text" placeholder="YYYY-MM-DD" />
+              </div>
+              <div class="field">
+                <label for="previewMetaDescription">Deskripsi / Sinopsis</label>
+                <textarea id="previewMetaDescription" rows="3" style="width:100%; border:1px solid var(--border); border-radius:8px; padding:0.5rem; font-family:inherit; background:var(--surface); color:var(--text);"></textarea>
+              </div>
+            </div>
+          </div>
+          <div class="epub-preview-side-footer">
+            <button id="savePreviewEpubBtn" type="button" class="btn btn-primary btn-sm" style="width:100%;">Simpan Perubahan</button>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/app.js?v=26"></script>
 </body>
 </html>
