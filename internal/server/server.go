@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"pdf2epub-go/internal/config"
@@ -325,10 +327,35 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, session s
 	writeJSON(w, http.StatusOK, s.jm.Get(rec.JobID, session))
 }
 
+func updateBatchProgressLocked(jr *JobRecord) {
+	total := len(jr.Books)
+	if total == 0 {
+		return
+	}
+	sumPct := 0
+	running := 0
+	done := 0
+	lastRunning := ""
+	for _, b := range jr.Books {
+		sumPct += b.ProgressPct
+		switch b.Status {
+		case "running":
+			running++
+			lastRunning = b.Filename
+		case "completed", "failed", "cancelled":
+			done++
+		}
+	}
+	jr.ProgressPct = sumPct / total
+	if total == 1 && lastRunning != "" {
+		jr.Stage = fmt.Sprintf("[1/1] %s", lastRunning)
+	} else if total > 1 {
+		jr.Stage = fmt.Sprintf("Memproses %d/%d PDF paralel (%d selesai)...", running, total, done)
+	}
+}
+
 func (s *Server) runJob(jobID string, pdfPaths []string, opts models.ConvertOptions) {
-	s.jm.sem <- struct{}{}
 	defer func() {
-		<-s.jm.sem
 		for _, p := range pdfPaths {
 			_ = os.Remove(p)
 		}
@@ -341,113 +368,172 @@ func (s *Server) runJob(jobID string, pdfPaths []string, opts models.ConvertOpti
 		return
 	}
 
+	totalBooks := len(pdfPaths)
+	parallelLimit := s.jm.maxConcurrent
+	if parallelLimit < 1 {
+		parallelLimit = 1
+	}
+	if totalBooks < parallelLimit {
+		parallelLimit = totalBooks
+	}
+
 	s.jm.Update(jobID, func(jr *JobRecord) {
 		jr.Status = "running"
 		jr.Stage = "Memulai konversi EPUB..."
-		jr.Logs = append(jr.Logs, fmt.Sprintf("%s | INFO | Memproses %d file PDF", nowTS(), len(pdfPaths)))
+		jr.Logs = append(jr.Logs, fmt.Sprintf("%s | INFO | Memproses %d file PDF (paralel maks %d job, %d worker/PDF)", nowTS(), totalBooks, parallelLimit, s.workers))
 	})
 
 	jobDir := filepath.Join(s.jm.rootDir, jobID)
 	outDir := filepath.Join(jobDir, "output")
-	anyOK := false
+
+	var anyOK int32
+	var wasCancelled int32
+	var nameMu sync.Mutex
+	usedNames := make(map[string]int, totalBooks)
+	var wg sync.WaitGroup
 
 	for idx, p := range pdfPaths {
-		if s.jm.IsCancelled(jobID) {
-			s.jm.Update(jobID, func(jr *JobRecord) {
-				jr.Status = "cancelled"
-				jr.Stage = "Dibatalkan oleh pengguna."
-			})
-			return
-		}
-		baseName := filepath.Base(p)
-		s.jm.Update(jobID, func(jr *JobRecord) {
-			jr.Books[idx].Status = "running"
-			jr.Books[idx].Stage = "Menganalisis PDF..."
-			jr.Stage = fmt.Sprintf("[%d/%d] %s", idx+1, len(pdfPaths), baseName)
-		})
-
-		opts.Workers = s.workers
-		doc, err := pdf.Analyze(p, opts, func(stage string, cur, tot int) {
-			pct := 0
-			if tot > 0 {
-				pct = int(float64(cur) / float64(tot) * 90.0)
+		wg.Add(1)
+		go func(idx int, p string) {
+			defer wg.Done()
+			if s.jm.IsCancelled(jobID) {
+				atomic.StoreInt32(&wasCancelled, 1)
+				s.jm.Update(jobID, func(jr *JobRecord) {
+					jr.Books[idx].Status = "cancelled"
+					jr.Books[idx].Stage = "Dibatalkan"
+					updateBatchProgressLocked(jr)
+				})
+				return
 			}
-			s.jm.Update(jobID, func(jr *JobRecord) {
-				jr.Books[idx].Stage = stage
-				jr.Books[idx].Current = cur
-				jr.Books[idx].Total = tot
-				jr.Books[idx].ProgressPct = pct
-				jr.ProgressPct = int((float64(idx) + float64(pct)/100.0) / float64(len(pdfPaths)) * 100.0)
-			})
-		}, func() bool {
-			return s.jm.IsCancelled(jobID)
-		})
-		if err != nil {
-			s.jm.Update(jobID, func(jr *JobRecord) {
-				jr.Books[idx].Status = "failed"
-				jr.Books[idx].Stage = "Gagal"
-				jr.Books[idx].Error = err.Error()
-				jr.Logs = append(jr.Logs, fmt.Sprintf("%s | ERROR | %s: %s", nowTS(), baseName, err.Error()))
-			})
-			continue
-		}
 
-		text.CleanDocument(doc, opts)
-		epubStem := sanitizeStem(doc.Metadata.Title, strings.TrimSuffix(baseName, filepath.Ext(baseName)))
-		epubName := epubStem + ".epub"
-		epubPath := filepath.Join(outDir, epubName)
+			s.jm.sem <- struct{}{}
+			defer func() { <-s.jm.sem }()
 
-		if err := epub.Build(doc, opts, epubPath); err != nil {
+			if s.jm.IsCancelled(jobID) {
+				atomic.StoreInt32(&wasCancelled, 1)
+				s.jm.Update(jobID, func(jr *JobRecord) {
+					jr.Books[idx].Status = "cancelled"
+					jr.Books[idx].Stage = "Dibatalkan"
+					updateBatchProgressLocked(jr)
+				})
+				return
+			}
+
+			baseName := filepath.Base(p)
 			s.jm.Update(jobID, func(jr *JobRecord) {
-				jr.Books[idx].Status = "failed"
-				jr.Books[idx].Stage = "Gagal membuat EPUB"
-				jr.Books[idx].Error = err.Error()
-				jr.Logs = append(jr.Logs, fmt.Sprintf("%s | ERROR | Build EPUB %s: %s", nowTS(), baseName, err.Error()))
+				jr.Books[idx].Status = "running"
+				jr.Books[idx].Stage = "Menganalisis PDF..."
+				updateBatchProgressLocked(jr)
 			})
-			continue
-		}
 
-		stat, _ := os.Stat(epubPath)
-		var size int64
-		if stat != nil {
-			size = stat.Size()
-		}
-		_ = os.Remove(p)
-		anyOK = true
-		s.jm.Update(jobID, func(jr *JobRecord) {
-			jr.Books[idx].Status = "completed"
-			jr.Books[idx].Stage = "Selesai!"
-			jr.Books[idx].ProgressPct = 100
-			jr.Outputs = append(jr.Outputs, JobOutput{
-				Filename:   epubName,
-				Format:     "epub",
-				SizeBytes:  size,
-				Success:    true,
-				Message:    "EPUB 3 berhasil dibuat",
-				Download:   fmt.Sprintf("/api/jobs/%s/download/%s", jobID, epubName),
-				InspectURL: fmt.Sprintf("/api/jobs/%s/inspect/%s", jobID, epubName),
-				CoverURL:   fmt.Sprintf("/api/jobs/%s/cover/%s", jobID, epubName),
+			bookOpts := opts
+			bookOpts.Workers = s.workers
+			doc, err := pdf.Analyze(p, bookOpts, func(stage string, cur, tot int) {
+				pct := 0
+				if tot > 0 {
+					pct = int(float64(cur) / float64(tot) * 90.0)
+				}
+				s.jm.Update(jobID, func(jr *JobRecord) {
+					jr.Books[idx].Stage = stage
+					jr.Books[idx].Current = cur
+					jr.Books[idx].Total = tot
+					jr.Books[idx].ProgressPct = pct
+					updateBatchProgressLocked(jr)
+				})
+			}, func() bool {
+				return s.jm.IsCancelled(jobID)
 			})
-			jr.Summaries = append(jr.Summaries, map[string]any{
-				"source_file": baseName,
-				"title":       doc.Metadata.Title,
-				"stats":       doc.Stats,
-				"formats": []map[string]any{{
-					"format":     "epub",
-					"filename":   epubName,
-					"size_bytes": size,
-					"success":    true,
-				}},
+			if err != nil {
+				if s.jm.IsCancelled(jobID) {
+					atomic.StoreInt32(&wasCancelled, 1)
+					s.jm.Update(jobID, func(jr *JobRecord) {
+						jr.Books[idx].Status = "cancelled"
+						jr.Books[idx].Stage = "Dibatalkan"
+						updateBatchProgressLocked(jr)
+					})
+					return
+				}
+				s.jm.Update(jobID, func(jr *JobRecord) {
+					jr.Books[idx].Status = "failed"
+					jr.Books[idx].Stage = "Gagal"
+					jr.Books[idx].Error = err.Error()
+					jr.Logs = append(jr.Logs, fmt.Sprintf("%s | ERROR | %s: %s", nowTS(), baseName, err.Error()))
+					updateBatchProgressLocked(jr)
+				})
+				return
+			}
+
+			text.CleanDocument(doc, bookOpts)
+			epubStem := sanitizeStem(doc.Metadata.Title, strings.TrimSuffix(baseName, filepath.Ext(baseName)))
+			nameMu.Lock()
+			cnt := usedNames[epubStem]
+			usedNames[epubStem] = cnt + 1
+			nameMu.Unlock()
+			if cnt > 0 {
+				epubStem = fmt.Sprintf("%s_%d", epubStem, cnt+1)
+			}
+			epubName := epubStem + ".epub"
+			epubPath := filepath.Join(outDir, epubName)
+
+			if err := epub.Build(doc, bookOpts, epubPath); err != nil {
+				s.jm.Update(jobID, func(jr *JobRecord) {
+					jr.Books[idx].Status = "failed"
+					jr.Books[idx].Stage = "Gagal membuat EPUB"
+					jr.Books[idx].Error = err.Error()
+					jr.Logs = append(jr.Logs, fmt.Sprintf("%s | ERROR | Build EPUB %s: %s", nowTS(), baseName, err.Error()))
+					updateBatchProgressLocked(jr)
+				})
+				return
+			}
+
+			stat, _ := os.Stat(epubPath)
+			var size int64
+			if stat != nil {
+				size = stat.Size()
+			}
+			_ = os.Remove(p)
+			atomic.StoreInt32(&anyOK, 1)
+			s.jm.Update(jobID, func(jr *JobRecord) {
+				jr.Books[idx].Status = "completed"
+				jr.Books[idx].Stage = "Selesai!"
+				jr.Books[idx].ProgressPct = 100
+				jr.Outputs = append(jr.Outputs, JobOutput{
+					Filename:   epubName,
+					Format:     "epub",
+					SizeBytes:  size,
+					Success:    true,
+					Message:    "EPUB 3 berhasil dibuat",
+					Download:   fmt.Sprintf("/api/jobs/%s/download/%s", jobID, epubName),
+					InspectURL: fmt.Sprintf("/api/jobs/%s/inspect/%s", jobID, epubName),
+					CoverURL:   fmt.Sprintf("/api/jobs/%s/cover/%s", jobID, epubName),
+				})
+				jr.Summaries = append(jr.Summaries, map[string]any{
+					"source_file": baseName,
+					"title":       doc.Metadata.Title,
+					"stats":       doc.Stats,
+					"formats": []map[string]any{{
+						"format":     "epub",
+						"filename":   epubName,
+						"size_bytes": size,
+						"success":    true,
+					}},
+				})
+				jr.Logs = append(jr.Logs, fmt.Sprintf("%s | INFO | EPUB selesai: %s (%d bytes)", nowTS(), epubName, size))
+				updateBatchProgressLocked(jr)
 			})
-			jr.Logs = append(jr.Logs, fmt.Sprintf("%s | INFO | EPUB selesai: %s (%d bytes)", nowTS(), epubName, size))
-		})
+		}(idx, p)
 	}
 
+	wg.Wait()
+
 	s.jm.Update(jobID, func(jr *JobRecord) {
-		if anyOK {
+		if atomic.LoadInt32(&anyOK) == 1 {
 			jr.Status = "completed"
 			jr.Stage = "Selesai!"
 			jr.ProgressPct = 100
+		} else if atomic.LoadInt32(&wasCancelled) == 1 || jr.CancelFlag {
+			jr.Status = "cancelled"
+			jr.Stage = "Dibatalkan oleh pengguna."
 		} else {
 			jr.Status = "failed"
 			jr.Stage = "Gagal konversi."
