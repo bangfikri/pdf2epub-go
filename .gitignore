@@ -1,0 +1,44 @@
+# Compiled binaries & Go test/coverage outputs
+/pdf2epub
+/pdf2epub-*
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Runtime jobs, logs, and PID files
+_web_jobs/
+*.log
+*.pid
+
+# Sample / generated documents & release archives
+*.pdf
+*.epub
+*.zip
+
+# macOS / AppleDouble / OS artifacts
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Python cache (if any helper scripts are run)
+__pycache__/
+*.py[cod]
+
+# Agent / AI assistant instructions & handover notes
+AGENTS.md
+HANDOVER.md
+CLAUDE.md
+GEMINI.md
+.agent/
+.claude/
+.cursor/
+.gemini/
+
+# Editor / IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
