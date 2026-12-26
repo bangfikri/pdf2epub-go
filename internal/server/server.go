@@ -48,6 +48,7 @@ type Server struct {
 	mux       *http.ServeMux
 	pdfSem    chan struct{}
 	workers   int
+	maxPages  int
 	stopCh    chan struct{}
 }
 
@@ -67,6 +68,7 @@ func New(jobsDir string, maxConcurrent, ttlSeconds int) (*Server, error) {
 		mux:      http.NewServeMux(),
 		pdfSem:   make(chan struct{}, 2),
 		workers:  1,
+		maxPages: MaxPDFPages,
 		stopCh:   make(chan struct{}),
 	}
 	s.registerRoutes()
@@ -82,6 +84,21 @@ func (s *Server) SetWorkers(n int) {
 		n = 16
 	}
 	s.workers = n
+}
+
+// SetMaxPages configures the maximum allowed page count per uploaded PDF.
+func (s *Server) SetMaxPages(n int) {
+	if n < 1 {
+		n = MaxPDFPages
+	}
+	s.maxPages = n
+}
+
+func (s *Server) effectiveMaxPages() int {
+	if s.maxPages < 1 {
+		return MaxPDFPages
+	}
+	return s.maxPages
 }
 
 // Handler returns the root http.Handler.
@@ -295,9 +312,10 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, session s
 			addSkipped(fname, fmt.Sprintf("PDF %s tidak memiliki halaman.", fname))
 			continue
 		}
-		if info.PageCount > MaxPDFPages {
+		maxPages := s.effectiveMaxPages()
+		if info.PageCount > maxPages {
 			_ = os.Remove(dst)
-			addSkipped(fname, fmt.Sprintf("Jumlah halaman %s (%d) melebihi batas maksimal %d halaman.", fname, info.PageCount, MaxPDFPages))
+			addSkipped(fname, fmt.Sprintf("Jumlah halaman %s (%d) melebihi batas maksimal %d halaman.", fname, info.PageCount, maxPages))
 			continue
 		}
 		bookIdx := len(books)

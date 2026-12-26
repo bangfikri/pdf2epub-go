@@ -135,6 +135,7 @@ Untuk Raspberry Pi 4/5 (4–8 GB RAM), gunakan `--workers 2` hingga `--workers 4
 | `-port` | `8000` | Port server HTTP |
 | `-max-jobs` | `2` | Maksimal job konversi paralel |
 | `-workers` | `1` | Worker paralel per PDF (`1`–`16`, mis. `4` untuk render/OCR lebih cepat) |
+| `-max-pages` | `800` | Batas maksimal halaman per file PDF yang diunggah |
 | `-job-ttl-seconds` | `3600` | Hapus otomatis job selesai lebih lama dari N detik (`0` = nonaktif) |
 | `-jobs-dir` | `_web_jobs` | Folder penyimpanan job (bisa via env `WEB_JOBS_DIR`) |
 | `-check-deps` | `false` | Periksa dependensi sistem lalu keluar |
