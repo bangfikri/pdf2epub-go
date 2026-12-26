@@ -255,47 +255,62 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, session s
 	}
 
 	clientIP := clientIPFromRequest(r)
-	var savedPDFs []string
+	var tasks []pdfTask
 	var books []JobBook
+	var skippedLogs []string
 	lastReason := ""
+	addSkipped := func(fname, reason string) {
+		lastReason = reason
+		logLine := fmt.Sprintf("%s | WARN | Dilewati: %s", nowTS(), reason)
+		skippedLogs = append(skippedLogs, logLine)
+		books = append(books, JobBook{
+			Index:    len(books) + 1,
+			Filename: fname,
+			Status:   "failed",
+			Stage:    "Dilewati",
+			Error:    reason,
+			Logs:     []string{logLine},
+		})
+	}
 	for idx, fh := range files {
 		fname := safeFilename(fh.Filename, fmt.Sprintf("dokumen_%d.pdf", idx+1))
 		dst := filepath.Join(rec.dir, "input", fname)
 		if err := saveUploadedFile(fh, dst); err != nil {
-			lastReason = fmt.Sprintf("Gagal menyimpan %s: %v", fname, err)
+			addSkipped(fname, fmt.Sprintf("Gagal menyimpan %s: %v", fname, err))
 			continue
 		}
 		if !isPDFFile(dst) {
 			_ = os.Remove(dst)
-			lastReason = fmt.Sprintf("File %s bukan PDF yang valid (header %%PDF- tidak ditemukan).", fname)
+			addSkipped(fname, fmt.Sprintf("File %s bukan PDF yang valid (header %%PDF- tidak ditemukan).", fname))
 			continue
 		}
 		info, err := pdf.InspectPDF(dst)
 		if err != nil {
 			_ = os.Remove(dst)
-			lastReason = fmt.Sprintf("Gagal membaca PDF %s: %v", fname, err)
+			addSkipped(fname, fmt.Sprintf("Gagal membaca PDF %s: %v", fname, err))
 			continue
 		}
 		if info.PageCount <= 0 {
 			_ = os.Remove(dst)
-			lastReason = fmt.Sprintf("PDF %s tidak memiliki halaman.", fname)
+			addSkipped(fname, fmt.Sprintf("PDF %s tidak memiliki halaman.", fname))
 			continue
 		}
 		if info.PageCount > MaxPDFPages {
 			_ = os.Remove(dst)
-			lastReason = fmt.Sprintf("Jumlah halaman %s (%d) melebihi batas maksimal %d halaman.", fname, info.PageCount, MaxPDFPages)
+			addSkipped(fname, fmt.Sprintf("Jumlah halaman %s (%d) melebihi batas maksimal %d halaman.", fname, info.PageCount, MaxPDFPages))
 			continue
 		}
-		savedPDFs = append(savedPDFs, dst)
+		bookIdx := len(books)
+		tasks = append(tasks, pdfTask{bookIdx: bookIdx, path: dst})
 		books = append(books, JobBook{
-			Index:    idx + 1,
+			Index:    bookIdx + 1,
 			Filename: fname,
 			Status:   "queued",
 			Stage:    "Menunggu antrean...",
 			Logs:     []string{},
 		})
 	}
-	if len(savedPDFs) == 0 {
+	if len(tasks) == 0 {
 		s.jm.Delete(rec.JobID, session)
 		s.jm.ClearCooldown(session, clientIP)
 		if lastReason == "" {
@@ -319,24 +334,38 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, session s
 
 	s.jm.Update(rec.JobID, func(jr *JobRecord) {
 		jr.Books = books
-		jr.Total = len(savedPDFs)
+		jr.Total = len(tasks)
 		jr.Options = opts
+		if len(skippedLogs) > 0 {
+			jr.Logs = append(jr.Logs, skippedLogs...)
+		}
 	})
 
-	go s.runJob(rec.JobID, savedPDFs, opts)
+	go s.runJob(rec.JobID, tasks, opts)
 	writeJSON(w, http.StatusOK, s.jm.Get(rec.JobID, session))
 }
 
+type pdfTask struct {
+	bookIdx int
+	path    string
+}
+
 func updateBatchProgressLocked(jr *JobRecord) {
-	total := len(jr.Books)
-	if total == 0 {
+	if len(jr.Books) == 0 {
 		return
 	}
+	total := 0
+	skipped := 0
 	sumPct := 0
 	running := 0
 	done := 0
 	lastRunning := ""
 	for _, b := range jr.Books {
+		if b.Status == "failed" && b.Stage == "Dilewati" {
+			skipped++
+			continue
+		}
+		total++
 		sumPct += b.ProgressPct
 		switch b.Status {
 		case "running":
@@ -346,18 +375,27 @@ func updateBatchProgressLocked(jr *JobRecord) {
 			done++
 		}
 	}
+	if total == 0 {
+		return
+	}
+	jr.Total = total
 	jr.ProgressPct = sumPct / total
+	jr.Current = done
 	if total == 1 && lastRunning != "" {
 		jr.Stage = fmt.Sprintf("[1/1] %s", lastRunning)
 	} else if total > 1 {
-		jr.Stage = fmt.Sprintf("Memproses %d/%d PDF paralel (%d selesai)...", running, total, done)
+		if skipped > 0 {
+			jr.Stage = fmt.Sprintf("Memproses %d/%d PDF paralel (%d selesai, %d dilewati)...", running, total, done, skipped)
+		} else {
+			jr.Stage = fmt.Sprintf("Memproses %d/%d PDF paralel (%d selesai)...", running, total, done)
+		}
 	}
 }
 
-func (s *Server) runJob(jobID string, pdfPaths []string, opts models.ConvertOptions) {
+func (s *Server) runJob(jobID string, tasks []pdfTask, opts models.ConvertOptions) {
 	defer func() {
-		for _, p := range pdfPaths {
-			_ = os.Remove(p)
+		for _, t := range tasks {
+			_ = os.Remove(t.path)
 		}
 		if opts.ExternalCoverPath != "" {
 			_ = os.Remove(opts.ExternalCoverPath)
@@ -368,7 +406,7 @@ func (s *Server) runJob(jobID string, pdfPaths []string, opts models.ConvertOpti
 		return
 	}
 
-	totalBooks := len(pdfPaths)
+	totalBooks := len(tasks)
 	parallelLimit := s.jm.maxConcurrent
 	if parallelLimit < 1 {
 		parallelLimit = 1
@@ -392,7 +430,7 @@ func (s *Server) runJob(jobID string, pdfPaths []string, opts models.ConvertOpti
 	usedNames := make(map[string]int, totalBooks)
 	var wg sync.WaitGroup
 
-	for idx, p := range pdfPaths {
+	for _, t := range tasks {
 		wg.Add(1)
 		go func(idx int, p string) {
 			defer wg.Done()
@@ -521,7 +559,7 @@ func (s *Server) runJob(jobID string, pdfPaths []string, opts models.ConvertOpti
 				jr.Logs = append(jr.Logs, fmt.Sprintf("%s | INFO | EPUB selesai: %s (%d bytes)", nowTS(), epubName, size))
 				updateBatchProgressLocked(jr)
 			})
-		}(idx, p)
+		}(t.bookIdx, t.path)
 	}
 
 	wg.Wait()

@@ -103,3 +103,52 @@ func TestPublicModeHardening(t *testing.T) {
 		t.Fatal("expected PNG magic bytes accepted")
 	}
 }
+
+func TestBatchParallelProgressAndSemaphore(t *testing.T) {
+	srv, err := New(t.TempDir(), 4, 900)
+	if err != nil {
+		t.Fatalf("New server failed: %v", err)
+	}
+	defer srv.Close()
+
+	if cap(srv.jm.sem) != 4 || srv.jm.maxConcurrent != 4 {
+		t.Fatalf("expected semaphore cap 4, got cap=%d maxConcurrent=%d", cap(srv.jm.sem), srv.jm.maxConcurrent)
+	}
+
+	jr := &JobRecord{
+		Books: []JobBook{
+			{Filename: "a.pdf", Status: "running", ProgressPct: 50},
+			{Filename: "b.pdf", Status: "running", ProgressPct: 30},
+			{Filename: "c.pdf", Status: "completed", ProgressPct: 100},
+			{Filename: "d.pdf", Status: "queued", ProgressPct: 0},
+		},
+	}
+	updateBatchProgressLocked(jr)
+	if jr.ProgressPct != 45 {
+		t.Fatalf("expected ProgressPct=45, got %d", jr.ProgressPct)
+	}
+	if jr.Current != 1 {
+		t.Fatalf("expected Current=1, got %d", jr.Current)
+	}
+	wantStage := "Memproses 2/4 PDF paralel (1 selesai)..."
+	if jr.Stage != wantStage {
+		t.Fatalf("expected Stage=%q, got %q", wantStage, jr.Stage)
+	}
+
+	// Skipped books stay visible in Books without skewing active total/progress.
+	jrSkipped := &JobRecord{
+		Books: []JobBook{
+			{Filename: "valid1.pdf", Status: "running", ProgressPct: 20},
+			{Filename: "valid2.pdf", Status: "running", ProgressPct: 40},
+			{Filename: "too_long.pdf", Status: "failed", Stage: "Dilewati", Error: "melebihi batas 800"},
+		},
+	}
+	updateBatchProgressLocked(jrSkipped)
+	if jrSkipped.Total != 2 || jrSkipped.Current != 0 || jrSkipped.ProgressPct != 30 {
+		t.Fatalf("unexpected skipped progress totals: total=%d current=%d pct=%d", jrSkipped.Total, jrSkipped.Current, jrSkipped.ProgressPct)
+	}
+	wantSkippedStage := "Memproses 2/2 PDF paralel (0 selesai, 1 dilewati)..."
+	if jrSkipped.Stage != wantSkippedStage {
+		t.Fatalf("expected Stage=%q, got %q", wantSkippedStage, jrSkipped.Stage)
+	}
+}
