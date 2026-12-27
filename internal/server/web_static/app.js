@@ -124,6 +124,7 @@
   function applyDefaults(d) {
     if (typeof d.remove_blank_pages === "boolean") $("removeBlankPages").checked = d.remove_blank_pages;
     if (typeof d.preserve_display_pages_as_image === "boolean") $("preserveDisplayPages").checked = d.preserve_display_pages_as_image;
+    if (typeof d.all_pages_as_image === "boolean") $("allPagesAsImage").checked = d.all_pages_as_image;
     if (typeof d.non_latin_as_image === "boolean") $("nonLatinAsImage").checked = d.non_latin_as_image;
     if (typeof d.center_align_as_image === "boolean") $("centerAlignAsImage").checked = d.center_align_as_image;
     if (typeof d.format_dialogue === "boolean") $("formatDialogue").checked = d.format_dialogue;
@@ -210,9 +211,13 @@
   }
 
   function addPdfFiles(fileList) {
-    const incoming = Array.from(fileList || []).filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+    const allowedExts = [".pdf", ".cbz", ".cbr", ".cb7", ".cbt"];
+    const incoming = Array.from(fileList || []).filter((f) => {
+      const low = f.name.toLowerCase();
+      return allowedExts.some((ext) => low.endsWith(ext));
+    });
     if (incoming.length === 0) {
-      showToast("Pilih file berekstensi .pdf");
+      showToast("Pilih file berekstensi .pdf, .cbz, .cbr, .cb7, atau .cbt");
       return;
     }
     for (const f of incoming) {
@@ -297,6 +302,7 @@
       exclude_pages: $("excludePages").value.trim(),
       remove_blank_pages: $("removeBlankPages").checked,
       preserve_display_pages_as_image: $("preserveDisplayPages").checked,
+      all_pages_as_image: $("allPagesAsImage").checked,
       non_latin_as_image: $("nonLatinAsImage").checked,
       center_align_as_image: $("centerAlignAsImage").checked,
       display_page_font_ratio: parseFloat($("displayFontRatio").value || "1.65"),
@@ -331,6 +337,7 @@
     ["batch_mode", "batchMode", "value"],
     ["remove_blank_pages", "removeBlankPages", "checked"],
     ["preserve_display_pages_as_image", "preserveDisplayPages", "checked"],
+    ["all_pages_as_image", "allPagesAsImage", "checked"],
     ["non_latin_as_image", "nonLatinAsImage", "checked"],
     ["center_align_as_image", "centerAlignAsImage", "checked"],
     ["format_dialogue", "formatDialogue", "checked"],
@@ -375,6 +382,7 @@
     batch_mode: "parallel",
     remove_blank_pages: true,
     preserve_display_pages_as_image: false,
+    all_pages_as_image: false,
     non_latin_as_image: false,
     center_align_as_image: false,
     format_dialogue: false,
@@ -671,6 +679,7 @@
       ["cover_from_first_page", "Cover dari hal. 1"],
       ["ocr_enabled", "OCR aktif"],
       ["extract_images", "Gambar & ikon konten"],
+      ["all_pages_as_image", "Semua halaman jadi gambar (tanpa OCR)"],
       ["non_latin_as_image", "Non-Latin jadi gambar inline"],
       ["center_align_as_image", "Rata tengah jadi gambar"],
       ["preserve_display_pages_as_image", "Hal. judul/border jadi gambar"],

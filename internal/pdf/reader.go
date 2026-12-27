@@ -143,18 +143,21 @@ func Analyze(
 	// When ExtractImages is true, detect pages with embedded images via `pdfimages -list`
 	// and fetch `<image>` bounding boxes per page inside workers so huge scanned PDFs
 	// (200+ pages) never hit pdftohtml's global timeout or silently fall back to -i.
-	usePerPageImages := opts.ExtractImages && hasBin("pdfimages")
+	usePerPageImages := !opts.AllPagesAsImage && opts.ExtractImages && hasBin("pdfimages")
 	var needsXMLImages map[int]bool
-	if usePerPageImages {
-		if detected, detErr := detectImagePagesViaPDFImages(pdfPath); detErr == nil {
-			needsXMLImages = detected
-		} else {
-			usePerPageImages = false
+	var xmlPages []xmlPage
+	if !opts.AllPagesAsImage {
+		if usePerPageImages {
+			if detected, detErr := detectImagePagesViaPDFImages(pdfPath); detErr == nil {
+				needsXMLImages = detected
+			} else {
+				usePerPageImages = false
+			}
 		}
-	}
-	xmlPages, err := parsePDFToHTMLXML(pdfPath, opts.ExtractImages && !usePerPageImages, tmpDir)
-	if err != nil {
-		xmlPages = nil
+		xmlPages, err = parsePDFToHTMLXML(pdfPath, opts.ExtractImages && !usePerPageImages, tmpDir)
+		if err != nil {
+			xmlPages = nil
+		}
 	}
 	pageXMLMap := make(map[int]xmlPage, len(xmlPages))
 	for _, xp := range xmlPages {
@@ -169,10 +172,12 @@ func Analyze(
 	panelDPI := opts.DisplayPageDPI
 	if panelDPI <= 0 {
 		panelDPI = 150
-	} else if panelDPI > 200 {
+	} else if !opts.AllPagesAsImage && panelDPI > 200 {
 		panelDPI = 200
-	} else if panelDPI < 110 {
-		panelDPI = 110
+	} else if panelDPI > 300 {
+		panelDPI = 300
+	} else if panelDPI < 100 {
+		panelDPI = 100
 	}
 
 	type pageResult struct {
@@ -200,8 +205,8 @@ func Analyze(
 			page.Height = xp.Height
 		}
 
-		// Force full-page image if requested
-		if imageOnlySet[p] {
+		// Force full-page image when all-pages-as-image mode is active or page is listed
+		if opts.AllPagesAsImage || imageOnlySet[p] {
 			if img, err := renderPageImage(pdfPath, p, panelDPI, tmpDir); err == nil {
 				if opts.RemoveBlankPages && layout.IsBlankImage(img) {
 					res.blank = true

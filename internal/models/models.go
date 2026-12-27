@@ -104,6 +104,7 @@ type ConvertOptions struct {
 	ExcludePages               string   `json:"exclude_pages"`
 	RemoveBlankPages           bool     `json:"remove_blank_pages"`
 	PreserveDisplayPages       bool     `json:"preserve_display_pages_as_image"`
+	AllPagesAsImage            bool     `json:"all_pages_as_image"`
 	NonLatinAsImage            bool     `json:"non_latin_as_image"`
 	CenterAlignAsImage         bool     `json:"center_align_as_image"`
 	DisplayPageFontRatio       float64  `json:"display_page_font_ratio"`

@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png" />
   <link rel="apple-touch-icon" href="/static/icon-192.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=26" />
+  <link rel="stylesheet" href="/static/styles.css?v=28" />
 </head>
 <body>
   <div class="app-shell">
@@ -66,7 +66,7 @@
             <label id="pdfDropzone" class="dropzone" for="pdfInput">
               <strong>Tarik &amp; lepas file PDF di sini</strong>
               <span>atau klik untuk memilih satu / beberapa file `.pdf`</span>
-              <input id="pdfInput" type="file" accept=".pdf,application/pdf" multiple />
+              <input id="pdfInput" type="file" accept=".pdf,.cbz,.cbr,.cb7,.cbt,application/pdf,application/vnd.comicbook+zip,application/vnd.comicbook-rar,application/x-cbz,application/x-cbr,application/x-cb7,application/x-cbt" multiple />
             </label>
             <div id="pdfFileList" class="file-list"></div>
           </div>
@@ -189,6 +189,10 @@
           <label class="toggle">
             <input id="continuousFlow" type="checkbox" />
             <span>Gabungkan teks continuous flow</span>
+          </label>
+          <label class="toggle">
+            <input id="allPagesAsImage" type="checkbox" />
+            <span>Simpan semua halaman sebagai gambar (tanpa OCR)</span>
           </label>
           <label class="toggle">
             <input id="nonLatinAsImage" type="checkbox" />
@@ -661,6 +665,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=26"></script>
+  <script src="/static/app.js?v=28"></script>
 </body>
 </html>

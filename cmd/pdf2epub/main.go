@@ -87,6 +87,7 @@ func runCLI(args []string) {
 	outPath := fs.String("out", "", "Path file EPUB output (default: <nama>.epub)")
 	ocrLang := fs.String("ocr-lang", "eng+ind", "Bahasa OCR Tesseract")
 	noOCR := fs.Bool("no-ocr", false, "Matikan OCR")
+	allPagesImg := fs.Bool("all-pages-as-image", false, "Simpan semua halaman sebagai gambar tanpa OCR/ekstraksi teks")
 	nonLatin := fs.Bool("non-latin-as-image", false, "Simpan teks non-Latin/Arab sebagai gambar inline")
 	centerImg := fs.Bool("center-align-as-image", false, "Simpan blok teks rata tengah sebagai gambar")
 	imagePages := fs.String("image-pages", "", "Nomor halaman wajib gambar (mis. 2,3,10-12)")
@@ -106,6 +107,7 @@ func runCLI(args []string) {
 	opts := config.DefaultOptions()
 	opts.OCRLanguages = *ocrLang
 	opts.OCREnabled = !*noOCR
+	opts.AllPagesAsImage = *allPagesImg
 	opts.NonLatinAsImage = *nonLatin
 	opts.CenterAlignAsImage = *centerImg
 	opts.ImageOnlyPages = *imagePages
@@ -119,7 +121,11 @@ func runCLI(args []string) {
 		target = strings.TrimSuffix(*inPath, filepath.Ext(*inPath)) + ".epub"
 	}
 
-	doc, err := pdf.Analyze(*inPath, opts, func(stage string, cur, tot int) {
+	analyzeFn := pdf.Analyze
+	if pdf.IsComicArchive(*inPath) {
+		analyzeFn = pdf.AnalyzeComic
+	}
+	doc, err := analyzeFn(*inPath, opts, func(stage string, cur, tot int) {
 		fmt.Printf("\r[%d/%d] %s", cur, tot, stage)
 	}, nil)
 	fmt.Println()

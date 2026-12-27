@@ -342,26 +342,43 @@ func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request, session s
 			addSkipped(fname, fmt.Sprintf("Gagal menyimpan %s: %v", fname, err))
 			continue
 		}
-		if !isPDFFile(dst) {
-			_ = os.Remove(dst)
-			addSkipped(fname, fmt.Sprintf("File %s bukan PDF yang valid (header %%PDF- tidak ditemukan).", fname))
-			continue
-		}
-		info, err := pdf.InspectPDF(dst)
-		if err != nil {
-			_ = os.Remove(dst)
-			addSkipped(fname, fmt.Sprintf("Gagal membaca PDF %s: %v", fname, err))
-			continue
-		}
-		if info.PageCount <= 0 {
-			_ = os.Remove(dst)
-			addSkipped(fname, fmt.Sprintf("PDF %s tidak memiliki halaman.", fname))
-			continue
+		pageCount := 0
+		if pdf.IsComicArchive(dst) {
+			cInfo, err := pdf.InspectComic(dst)
+			if err != nil {
+				_ = os.Remove(dst)
+				addSkipped(fname, fmt.Sprintf("Gagal membaca komik %s: %v", fname, err))
+				continue
+			}
+			pageCount = cInfo.PageCount
+			if pageCount <= 0 {
+				_ = os.Remove(dst)
+				addSkipped(fname, fmt.Sprintf("Arsip komik %s tidak memiliki gambar halaman.", fname))
+				continue
+			}
+		} else {
+			if !isPDFFile(dst) {
+				_ = os.Remove(dst)
+				addSkipped(fname, fmt.Sprintf("File %s bukan PDF/CBZ/CBR/CB7/CBT yang valid.", fname))
+				continue
+			}
+			info, err := pdf.InspectPDF(dst)
+			if err != nil {
+				_ = os.Remove(dst)
+				addSkipped(fname, fmt.Sprintf("Gagal membaca PDF %s: %v", fname, err))
+				continue
+			}
+			pageCount = info.PageCount
+			if pageCount <= 0 {
+				_ = os.Remove(dst)
+				addSkipped(fname, fmt.Sprintf("PDF %s tidak memiliki halaman.", fname))
+				continue
+			}
 		}
 		maxPages := s.effectiveMaxPages()
-		if info.PageCount > maxPages {
+		if pageCount > maxPages {
 			_ = os.Remove(dst)
-			addSkipped(fname, fmt.Sprintf("Jumlah halaman %s (%d) melebihi batas maksimal %d halaman.", fname, info.PageCount, maxPages))
+			addSkipped(fname, fmt.Sprintf("Jumlah halaman %s (%d) melebihi batas maksimal %d halaman.", fname, pageCount, maxPages))
 			continue
 		}
 		bookIdx := len(books)
@@ -530,7 +547,11 @@ func (s *Server) runJob(jobID string, tasks []pdfTask, opts models.ConvertOption
 
 			bookOpts := opts
 			bookOpts.Workers = s.workers
-			doc, err := pdf.Analyze(p, bookOpts, func(stage string, cur, tot int) {
+			analyzeFn := pdf.Analyze
+			if pdf.IsComicArchive(p) {
+				analyzeFn = pdf.AnalyzeComic
+			}
+			doc, err := analyzeFn(p, bookOpts, func(stage string, cur, tot int) {
 				pct := 0
 				if tot > 0 {
 					pct = int(float64(cur) / float64(tot) * 90.0)

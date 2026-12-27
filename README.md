@@ -145,10 +145,11 @@ Untuk Raspberry Pi 4/5 (4–8 GB RAM), gunakan `--workers 2` hingga `--workers 4
 ### Mode CLI (`./pdf2epub convert`)
 | Flag | Default | Keterangan |
 |---|---|---|
-| `-in` | *(wajib)* | Path file PDF sumber (juga bisa argumen posisional pertama) |
+| `-in` | *(wajib)* | Path file PDF / komik (`.cbz`, `.cbr`, `.cb7`, `.cbt`) sumber (juga bisa argumen posisional pertama) |
 | `-out` | `<nama>.epub` | Path file EPUB 3 output |
 | `-ocr-lang` | `eng+ind` | Bahasa OCR Tesseract |
 | `-no-ocr` | `false` | Matikan OCR |
+| `-all-pages-as-image` | `false` | Simpan semua halaman PDF langsung sebagai gambar tanpa OCR/ekstraksi teks |
 | `-non-latin-as-image` | `false` | Simpan teks non-Latin/Arab sebagai gambar inline |
 | `-center-align-as-image` | `false` | Simpan blok teks rata tengah sebagai gambar |
 | `-image-pages` | `""` | Nomor halaman wajib gambar (mis. `2,3,10-12`) |

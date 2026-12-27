@@ -1,4 +1,4 @@
-const CACHE_NAME = "pdf2ebook-shell-v26";
+const CACHE_NAME = "pdf2ebook-shell-v28";
 const APP_SHELL = [
   "/",
   "/manifest.json",
