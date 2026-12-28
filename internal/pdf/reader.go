@@ -146,6 +146,7 @@ func Analyze(
 	usePerPageImages := !opts.AllPagesAsImage && opts.ExtractImages && hasBin("pdfimages")
 	var needsXMLImages map[int]bool
 	var xmlPages []xmlPage
+	var xmlOutline []models.HeadingEntry
 	if !opts.AllPagesAsImage {
 		if usePerPageImages {
 			if detected, detErr := detectImagePagesViaPDFImages(pdfPath); detErr == nil {
@@ -154,11 +155,19 @@ func Analyze(
 				usePerPageImages = false
 			}
 		}
-		xmlPages, err = parsePDFToHTMLXML(pdfPath, opts.ExtractImages && !usePerPageImages, tmpDir)
+		xmlPages, xmlOutline, err = parsePDFToHTMLXML(pdfPath, opts.ExtractImages && !usePerPageImages, tmpDir, totalPages)
 		if err != nil {
 			xmlPages = nil
 		}
+		if len(xmlOutline) > 0 {
+			doc.TOC = xmlOutline
+		} else {
+			doc.TOC = extractOutlineMutoolFallback(pdfPath, totalPages)
+		}
+	} else {
+		doc.TOC = ExtractOutline(pdfPath, totalPages)
 	}
+	doc.Stats["headings_count"] = len(doc.TOC)
 	pageXMLMap := make(map[int]xmlPage, len(xmlPages))
 	for _, xp := range xmlPages {
 		pageXMLMap[xp.Number] = xp
@@ -564,7 +573,7 @@ func parsePageXMLImages(pdfPath string, pageNum int, tmpDir string) ([]xmlImage,
 	return nil, 0, 0, nil
 }
 
-func parsePDFToHTMLXML(pdfPath string, extractImages bool, tmpDir string) ([]xmlPage, error) {
+func parsePDFToHTMLXML(pdfPath string, extractImages bool, tmpDir string, totalPages int) ([]xmlPage, []models.HeadingEntry, error) {
 	var raw []byte
 	var err error
 	if extractImages {
@@ -573,26 +582,27 @@ func parsePDFToHTMLXML(pdfPath string, extractImages bool, tmpDir string) ([]xml
 			// Fallback to stdout without images if disk-based extraction fails
 			raw, err = runOutputTimeout(timeoutLayout, "pdftohtml", "-xml", "-i", "-stdout", "-nodrm", pdfPath)
 			if err != nil {
-				return nil, fmt.Errorf("pdftohtml: %s", strings.TrimSpace(string(out)))
+				return nil, nil, fmt.Errorf("pdftohtml: %s", strings.TrimSpace(string(out)))
 			}
 		} else {
 			xmlPath := prefix + ".xml"
 			raw, err = os.ReadFile(xmlPath)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	} else {
 		raw, err = runOutputTimeout(timeoutLayout, "pdftohtml", "-xml", "-i", "-stdout", "-nodrm", pdfPath)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
+	outline := parseOutlineFromPDFToHTMLXML(raw, totalPages)
 	var parsed xmlPDF2XML
 	if err := xml.Unmarshal(raw, &parsed); err != nil {
-		return nil, err
+		return nil, outline, err
 	}
-	return parsed.Pages, nil
+	return parsed.Pages, outline, nil
 }
 
 // splitSubAndFullPageImages separates full-page overlay/background images

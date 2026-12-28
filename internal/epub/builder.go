@@ -143,9 +143,59 @@ func Build(doc *models.DocumentData, opts models.ConvertOptions, outPath string)
 		pendingMerge = false
 	}
 
+	// Map PDF outline / TOC entries onto emitted pages so anchors and nav.xhtml match.
+	type tocAnchor struct {
+		id    string
+		title string
+		level int
+	}
+	var emittedPages []int
 	for _, pg := range doc.Pages {
 		if pg.Blank || pg.Excluded {
 			continue
+		}
+		emittedPages = append(emittedPages, pg.PageNumber)
+	}
+	var tocLinks []tocAnchor
+	anchorsByPage := make(map[int][]tocAnchor)
+	if len(doc.TOC) > 0 && len(emittedPages) > 0 {
+		for i, entry := range doc.TOC {
+			title := strings.TrimSpace(entry.Title)
+			if title == "" {
+				continue
+			}
+			lvl := entry.Level
+			if lvl < 1 {
+				lvl = 1
+			} else if lvl > 6 {
+				lvl = 6
+			}
+			targetPage := emittedPages[len(emittedPages)-1]
+			for _, ep := range emittedPages {
+				if ep >= entry.Page {
+					targetPage = ep
+					break
+				}
+			}
+			anc := tocAnchor{
+				id:    fmt.Sprintf("ch-%d", i+1),
+				title: title,
+				level: lvl,
+			}
+			tocLinks = append(tocLinks, anc)
+			anchorsByPage[targetPage] = append(anchorsByPage[targetPage], anc)
+		}
+	}
+
+	for _, pg := range doc.Pages {
+		if pg.Blank || pg.Excluded {
+			continue
+		}
+		if ancs := anchorsByPage[pg.PageNumber]; len(ancs) > 0 {
+			flushParagraph()
+			for _, anc := range ancs {
+				body.WriteString(fmt.Sprintf(`  <div id="%s" class="toc-anchor"></div>`+"\n", html.EscapeString(anc.id)))
+			}
 		}
 		if pg.DisplayOnly && pg.DisplayImg != nil && len(pg.DisplayImg.Data) > 0 {
 			flushParagraph()
@@ -367,12 +417,65 @@ span.speaker { font-weight: bold; }
 p.inline-crop, p.center-crop, p.content-image { text-align: center; margin: 0.8em auto; }
 section.footnotes { margin-top: 2em; padding-top: 0.8em; border-top: 1px solid #999; font-size: %.2fem; }
 section.footnotes ol { padding-left: 1.4em; }
+.toc-anchor { height: 0; margin: 0; padding: 0; }
 `, fnRatio)
 	if err := addZipText(zw, "OEBPS/styles.css", css); err != nil {
 		return err
 	}
 
 	// 7. nav.xhtml (EPUB 3 Navigation)
+	var navList strings.Builder
+	if len(tocLinks) == 0 {
+		navList.WriteString("    <ol>\n      <li><a href=\"content.xhtml\">Mulai Membaca</a></li>\n    </ol>\n")
+	} else {
+		// Build valid nested EPUB 3 <ol> tree from normalized heading levels.
+		curLevel := 0
+		openLI := false
+		for _, anc := range tocLinks {
+			lvl := anc.level
+			if lvl > curLevel+1 {
+				lvl = curLevel + 1
+			}
+			for lvl > curLevel {
+				if curLevel > 0 && !openLI {
+					navList.WriteString(strings.Repeat("  ", curLevel+2) + "<li>\n")
+					openLI = true
+				}
+				navList.WriteString(strings.Repeat("  ", curLevel+2) + "<ol>\n")
+				curLevel++
+				openLI = false
+			}
+			for lvl < curLevel {
+				if openLI {
+					navList.WriteString("</li>\n")
+					openLI = false
+				}
+				curLevel--
+				navList.WriteString(strings.Repeat("  ", curLevel+2) + "</ol>\n")
+				navList.WriteString(strings.Repeat("  ", curLevel+2) + "</li>\n")
+			}
+			if openLI {
+				navList.WriteString("</li>\n")
+			}
+			navList.WriteString(fmt.Sprintf(`%s<li><a href="content.xhtml#%s">%s</a>`,
+				strings.Repeat("  ", curLevel+2),
+				html.EscapeString(anc.id),
+				html.EscapeString(anc.title),
+			))
+			openLI = true
+		}
+		for curLevel > 0 {
+			if openLI {
+				navList.WriteString("</li>\n")
+				openLI = false
+			}
+			curLevel--
+			navList.WriteString(strings.Repeat("  ", curLevel+2) + "</ol>\n")
+			if curLevel > 0 {
+				navList.WriteString(strings.Repeat("  ", curLevel+2) + "</li>\n")
+			}
+		}
+	}
 	navXHTML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="%s">
@@ -383,13 +486,10 @@ section.footnotes ol { padding-left: 1.4em; }
 <body>
   <nav epub:type="toc" id="toc">
     <h1>Daftar Isi</h1>
-    <ol>
-      <li><a href="content.xhtml">Mulai Membaca</a></li>
-    </ol>
-  </nav>
+%s  </nav>
 </body>
 </html>
-`, html.EscapeString(lang))
+`, html.EscapeString(lang), navList.String())
 	if err := addZipText(zw, "OEBPS/nav.xhtml", navXHTML); err != nil {
 		return err
 	}
